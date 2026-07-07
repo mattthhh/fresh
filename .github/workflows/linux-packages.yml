@@ -400,6 +400,158 @@ jobs:
           echo ""
           echo "=== deb upgrade test PASSED ==="
 
+  # Build .rpm package compatible with RHEL8 / EL8 (glibc 2.28)
+  # The standard RPM is built on Ubuntu 20.04 (glibc 2.31) which is too recent
+  # for RHEL8. This job builds on AlmaLinux 8 (binary-compatible with RHEL8,
+  # glibc 2.28) so the resulting RPM installs on RHEL8, CentOS Stream 8, etc.
+  build-rpm-rhel8:
+    runs-on: ubuntu-latest
+    container:
+      image: almalinux:8
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Install system dependencies
+        run: |
+          dnf install -y --allowerasing \
+            ca-certificates \
+            curl \
+            git \
+            gcc \
+            gcc-c++ \
+            make \
+            pkg-config \
+            clang \
+            clang-devel \
+            tar \
+            gzip \
+            xz
+
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      # rust-toolchain.toml overrides the targets parameter above, so we need to explicitly add it
+      - name: Add target
+        run: rustup target add x86_64-unknown-linux-gnu
+
+      - name: Install cargo-generate-rpm
+        run: cargo install cargo-generate-rpm
+
+      - name: Build release binary
+        run: cargo build --release --target x86_64-unknown-linux-gnu
+
+      - name: Strip binary to reduce size
+        run: |
+          strip target/x86_64-unknown-linux-gnu/release/fresh
+          ls -la target/x86_64-unknown-linux-gnu/release/fresh
+
+      - name: Setup target symlink for packaging
+        run: |
+          # cargo-generate-rpm's asset paths are relative to the crate dir;
+          # symlink so they resolve to the workspace target/.
+          ln -s ../../target crates/fresh-editor/target
+
+      - name: Build .rpm package (EL8 compatible)
+        working-directory: crates/fresh-editor
+        run: |
+          # Use xz payload compression (supported by RPM 4.14 on RHEL8/EL8).
+          # The el8 release tag distinguishes this RPM from the standard one.
+          cargo generate-rpm --target x86_64-unknown-linux-gnu \
+            --set-metadata 'release="1.el8"' \
+            --payload-compress xz
+
+      - name: Collect packages
+        run: |
+          mkdir -p packages
+          find target/x86_64-unknown-linux-gnu/generate-rpm -name "*.el8.*.rpm" -exec cp {} packages/ \;
+          ls -la packages/
+
+      - name: Upload RHEL8 RPM package
+        uses: actions/upload-artifact@v6
+        with:
+          name: artifacts-linux-packages-rhel8-amd64
+          path: packages/*
+
+  # Test .rpm package installation on RHEL8-compatible distributions
+  test-rpm-rhel8:
+    needs:
+      - build-rpm-rhel8
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - distro: almalinux:8
+            name: AlmaLinux 8
+          - distro: rockylinux:8
+            name: Rocky Linux 8
+    runs-on: ubuntu-22.04
+    container:
+      image: ${{ matrix.distro }}
+    steps:
+      - name: Download .rpm package
+        uses: actions/download-artifact@v7
+        with:
+          name: artifacts-linux-packages-rhel8-amd64
+          path: packages/
+
+      - name: Install .rpm package
+        run: |
+          dnf install -y file
+          dnf install -y --setopt=tsflags='' packages/*.rpm
+
+      - name: Verify installation
+        run: |
+          echo "=== Testing on ${{ matrix.name }} ==="
+
+          echo ""
+          echo "=== Checking installed files ==="
+          rpm -ql fresh-editor
+
+          echo ""
+          echo "=== Verifying binary location ==="
+          ls -la /usr/bin/fresh
+          test -x /usr/bin/fresh || { echo "Binary not executable"; exit 1; }
+          test -f /usr/bin/fresh || { echo "/usr/bin/fresh is not a regular file"; exit 1; }
+          test ! -L /usr/bin/fresh || { echo "/usr/bin/fresh should not be a symlink"; exit 1; }
+          # First bytes are the ELF magic, not "#!/bin/sh" — confirms binary, not wrapper.
+          file /usr/bin/fresh | grep -q ELF || { echo "/usr/bin/fresh is not an ELF binary"; exit 1; }
+
+          echo ""
+          echo "=== Verifying /usr/share/fresh-editor/ is NOT shipped ==="
+          test ! -d /usr/share/fresh-editor || { echo "/usr/share/fresh-editor/ leaked into package"; ls -la /usr/share/fresh-editor; exit 1; }
+
+          echo ""
+          echo "=== Testing binary ==="
+          fresh --version
+          /usr/bin/fresh --version
+
+          echo ""
+          echo "=== Verifying man page installed ==="
+          ls -la /usr/share/man/man1/fresh.1* || { echo "Man page missing"; exit 1; }
+
+          echo ""
+          echo "=== Verifying desktop entry + icons ==="
+          ls -la /usr/share/applications/fresh.desktop
+          ls /usr/share/icons/hicolor/*/apps/fresh.png | head
+
+          echo ""
+          echo "=== Testing uninstall ==="
+          dnf remove -y fresh-editor
+
+          echo ""
+          echo "=== Verifying binary removed ==="
+          test ! -e /usr/bin/fresh || { echo "Binary not removed after uninstall"; exit 1; }
+
+          echo ""
+          echo "rpm package test PASSED on ${{ matrix.name }}"
+
   # Test .rpm package upgrade from previous version
   test-rpm-upgrade:
     needs:
@@ -619,7 +771,7 @@ jobs:
   # Final job that depends on all tests to ensure failures propagate to caller
   # This job will fail if any dependent job fails, causing the reusable workflow to fail
   linux-packages-complete:
-    needs: [build-linux-packages, build-deb-source, test-deb-package, test-rpm-package, test-deb-upgrade, test-rpm-upgrade]
+    needs: [build-linux-packages, build-rpm-rhel8, build-deb-source, test-deb-package, test-rpm-package, test-rpm-rhel8, test-deb-upgrade, test-rpm-upgrade]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-22.04
     steps:
@@ -628,9 +780,11 @@ jobs:
         run: |
           echo "One or more jobs failed:"
           echo "  build-linux-packages: ${{ needs.build-linux-packages.result }}"
+          echo "  build-rpm-rhel8: ${{ needs.build-rpm-rhel8.result }}"
           echo "  build-deb-source: ${{ needs.build-deb-source.result }}"
           echo "  test-deb-package: ${{ needs.test-deb-package.result }}"
           echo "  test-rpm-package: ${{ needs.test-rpm-package.result }}"
+          echo "  test-rpm-rhel8: ${{ needs.test-rpm-rhel8.result }}"
           echo "  test-deb-upgrade: ${{ needs.test-deb-upgrade.result }}"
           echo "  test-rpm-upgrade: ${{ needs.test-rpm-upgrade.result }}"
           exit 1

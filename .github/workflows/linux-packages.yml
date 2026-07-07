@@ -419,6 +419,7 @@ jobs:
             git \
             gcc \
             gcc-c++ \
+            binutils \
             make \
             pkg-config \
             clang \
